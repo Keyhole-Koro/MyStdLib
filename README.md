@@ -54,6 +54,7 @@ Hosted modules:
 | `hosted/fs.mln` | `Result`-based filesystem client API |
 | `hosted/process.mln` | generic process client API; `spawn()` returns `Result<Pid, SpawnError>` |
 | `hosted/log.mln` | hosted diagnostic output |
+| `hosted/net.mln` | network client API: `info()`, `ping_send`/`ping_result`, `udp_bind`/`udp_send`/`udp_recv`/`udp_close`, `parse_ip`/`format_ip`; a call that must wait for the network sleeps until MyOS raises `ProcessSignal::NET` |
 | `platform/myos/syscall.masm` | MyOS syscall trap binding |
 
 Shared contracts used by hosted modules:
@@ -62,6 +63,7 @@ Shared contracts used by hosted modules:
 | --- | --- |
 | `contracts/io/fs.contract.mln` | `FsError` and `SeekWhence` |
 | `contracts/myos/services.contract.mln` | OS_CALL service numbers |
+| `contracts/myos/net-args.contract.mln` | `NetError`, `NetInfo`, `PingReply` and the NET_* argument records |
 
 Used by [MyKernel](https://github.com/Keyhole-Koro/MyKernel),
 [MyOS](https://github.com/Keyhole-Koro/MyOS), and exercised by

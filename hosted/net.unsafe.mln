@@ -1,0 +1,247 @@
+namespace net;
+
+// Network API for a hosted MyLang program: the client side of MyOS's network
+// services (an IPv4 stack on the MyNet card, address 10.0.0.N/24), not the
+// stack itself. Addresses are IPv4 addresses as one word in written order
+// (parse_ip("10.0.0.2") is 0x0A000002).
+
+import myos_service from "@std/platform/myos/service.mln";
+import { OsCall } from "@contracts/myos/services.contract.mln";
+import { SyscallFailure, ProcessSignal } from "@contracts/myos/syscall.contract.mln";
+import { sys_wait_notification } from "@std/platform/myos/syscall.masm";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+import { Text } from "@std/text/text.mln";
+import str from "@std/text/str.mln";
+import myos_net_args from "@contracts/myos/net-args.contract.mln";
+import {
+    NetError, NetInfo, PingReply, UdpReceived,
+    NetInfoArgs, NetPingArgs, NetPingResultArgs, NetUdpBindArgs,
+    NetUdpSendArgs, NetUdpRecvArgs, NetUdpCloseArgs
+} from "@contracts/myos/net-args.contract.mln";
+
+// The OS writes a call's answer through result_out only when it takes the
+// call. Each call below starts its answer as Err(NoNetwork), so one the OS
+// refused -- a record or buffer that is not this process's memory, or an OS
+// without these services -- reads as no network, not whatever the stack held.
+
+/**
+ * Sends one argument record under the service its contract binds it to.
+ * @param args Argument record; its result_out names the caller's reply slot.
+ * @return The OS_CALL transport status; the service result is in result_out.
+ */
+Result<i32, SyscallFailure> send<A: OsCall>(A *args) {
+    return myos_service.call(A::service(), (i32)args);
+}
+
+/**
+ * Sleeps until the OS has news for this process's pings or ports. A Pending
+ * answer armed ProcessSignal::NET for this thread, so news that came after
+ * that answer ends the wait at once.
+ */
+void wait_for_news() {
+    i32 woken = 0;
+    sys_wait_notification(ProcessSignal::NET, &woken);
+}
+
+/** The machine's interface: its MAC and IPv4 address and the stack's counters.
+ * @return The interface, or Err(NoNetwork) when the machine has none.
+ */
+@safe
+export Result<NetInfo, NetError> info() {
+    Result<NetInfo, NetError> result = Err(NetError::NoNetwork);
+    NetInfoArgs args = NetInfoArgs { result_out: &result };
+    send<NetInfoArgs>(&args);
+    return result;
+}
+
+/** Send one ICMP echo request (56 bytes of data, the low 16 bits of this
+ * process's pid as its identifier). Collect the answer with ping_result.
+ * @param ip Address to ping.
+ * @param sequence Sequence number, 0 to 65535.
+ * @return Ok once it is sent or waits for the address, or the error:
+ *         NoNetwork, Unreachable (not on this network), NoSlot, BadArgs.
+ */
+@safe
+export Result<_, NetError> ping_send(i32 ip, i32 sequence) {
+    Result<_, NetError> result = Err(NetError::NoNetwork);
+    NetPingArgs args = NetPingArgs { destination: ip, sequence: sequence, result_out: &result };
+    send<NetPingArgs>(&args);
+    return result;
+}
+
+/** Wait for the answer to a ping: the thread sleeps until it comes.
+ * @param sequence The ping's sequence number.
+ * @return The reply (round-trip time in kernel clock units, 256 a tick, from
+ *         ping_send to the reply, any ARP exchange for the address included),
+ *         or TimedOut after 1000 ticks, Unreachable when no host answered for
+ *         the address, BadArgs when no ping has that number, NoNetwork.
+ */
+@safe
+export Result<PingReply, NetError> ping_result(i32 sequence) {
+    while (1) {
+        Result<PingReply, NetError> result = Err(NetError::NoNetwork);
+        NetPingResultArgs args = NetPingResultArgs { sequence: sequence, result_out: &result };
+        send<NetPingResultArgs>(&args);
+        bool pending = case result of { Err(NetError::Pending) -> true; _ -> false; };
+        if (!pending) { return result; }
+        wait_for_news();
+    }
+}
+
+/** Take a UDP port, until udp_close or the end of the process.
+ * @param port The port, 1 to 65535; 0 takes a free one from 49152 up.
+ * @return The port, or NoNetwork, PortInUse, NoSlot, BadArgs.
+ */
+@safe
+export Result<i32, NetError> udp_bind(i32 port) {
+    Result<i32, NetError> result = Err(NetError::NoNetwork);
+    NetUdpBindArgs args = NetUdpBindArgs { port: port, result_out: &result };
+    send<NetUdpBindArgs>(&args);
+    return result;
+}
+
+/** Send one datagram from a port this process holds.
+ * @param port The port it goes from.
+ * @param ip Address it goes to.
+ * @param destination_port Port it goes to.
+ * @param data Its bytes, at most 512.
+ * @return Ok once it is sent or waits for the address, or the error:
+ *         NoNetwork, NoPort, TooLong, Unreachable, NoSlot, BadArgs.
+ */
+@safe
+export Result<_, NetError> udp_send(i32 port, i32 ip, i32 destination_port, str data) {
+    Result<_, NetError> result = Err(NetError::NoNetwork);
+    NetUdpSendArgs args = NetUdpSendArgs {
+        port: port, destination: ip, destination_port: destination_port,
+        data: data.data, length: data.length, result_out: &result
+    };
+    send<NetUdpSendArgs>(&args);
+    return result;
+}
+
+/**
+ * A datagram received on a port.
+ * @property source The sender's IPv4 address.
+ * @property source_port The sender's port.
+ * @property length Bytes in data.
+ * @property data The bytes.
+ */
+export struct UdpMessage {
+    i32 source;
+    i32 source_port;
+    i32 length;
+    char data[512];   // myos_net_args.UDP_DATA_MAX
+};
+
+/** The datagram's bytes as a string view, which may hold any byte. */
+@safe
+export str (UdpMessage self) text() {
+    return str { data: &self.data[0], length: self.length };
+}
+
+/** Wait for the next datagram on a port this process holds: the thread
+ * sleeps until one comes. A port has one receive deadline, so receive on a
+ * port from one thread at a time: an untimed receive cancels another
+ * thread's deadline, and an expiry ends whichever receive asks first.
+ * @param port The port.
+ * @param timeout_ticks Ticks to wait at most; 0 or less waits as long as it takes.
+ * @return The datagram, or TimedOut, NoPort, NoNetwork.
+ */
+@safe
+export Result<UdpMessage, NetError> udp_recv(i32 port, i32 timeout_ticks) {
+    UdpMessage message = UdpMessage {};
+    while (1) {
+        Result<UdpReceived, NetError> result = Err(NetError::NoNetwork);
+        NetUdpRecvArgs args = NetUdpRecvArgs {
+            port: port, buffer: &message.data[0], capacity: myos_net_args.UDP_DATA_MAX,
+            timeout: timeout_ticks, result_out: &result
+        };
+        send<NetUdpRecvArgs>(&args);
+        case result of {
+            Ok(received) -> ({
+                message.source = received.source;
+                message.source_port = received.source_port;
+                message.length = received.length;
+                return Ok(message);
+            });
+            Err(NetError::Pending) -> wait_for_news();
+            Err(error) -> ({ return Err(error); });
+        };
+    }
+}
+
+/** Give a port back; datagrams still queued on it are dropped.
+ * @param port The port.
+ */
+@safe
+export void udp_close(i32 port) {
+    NetUdpCloseArgs args = NetUdpCloseArgs { port: port };
+    send<NetUdpCloseArgs>(&args);
+}
+
+/** Read an IPv4 address written as four numbers 0 to 255 with dots between.
+ * @param text The address, such as "10.0.0.2".
+ * @return The address as one word, or None when text is not one.
+ */
+@safe
+export Option<i32> parse_ip(str text) {
+    i32 address = 0;
+    i32 parts = 0;
+    i32 at = 0;
+    while (parts < 4) {
+        if (parts > 0) {
+            if (at >= text.length || text.byte(at) != '.') { return None; }
+            at++;
+        }
+        i32 value = 0;
+        i32 digits = 0;
+        while (at < text.length && text.byte(at) >= '0' && text.byte(at) <= '9' && digits < 4) {
+            value = value * 10 + (text.byte(at) - '0');
+            digits++;
+            at++;
+        }
+        if (digits == 0 || digits > 3 || value > 255) { return None; }
+        address = (address << 8) | value;
+        parts++;
+    }
+    if (at != text.length) { return None; }
+    return Some(address);
+}
+
+/** Write an IPv4 address as four numbers with dots between.
+ * @param ip The address.
+ * @return The text, such as "10.0.0.2".
+ */
+@safe
+export Text<16> format_ip(i32 ip) {
+    Text<16> text = Text<16> {};
+    i32 shift = 24;
+    while (shift >= 0) {
+        i32 octet = (ip >> shift) & 0xFF;
+        Text<12> part = octet.to_string();
+        text.append(part.as_str());
+        if (shift > 0) { text.push((u8)'.'); }
+        shift = shift - 8;
+    }
+    return text;
+}
+
+/** Write the interface's MAC address as six two-digit hex numbers with colons between.
+ * @param info The interface.
+ * @return The text, such as "02:00:00:00:00:01".
+ */
+@safe
+export Text<18> format_mac(NetInfo info) {
+    str digits = "0123456789abcdef";
+    Text<18> text = Text<18> {};
+    i32 i = 0;
+    while (i < 6) {
+        if (i > 0) { text.push((u8)':'); }
+        i32 octet = (i32)info.mac[i];
+        text.push((u8)digits.byte((octet >> 4) & 0xF));
+        text.push((u8)digits.byte(octet & 0xF));
+        i++;
+    }
+    return text;
+}
